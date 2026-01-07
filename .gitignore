@@ -1,0 +1,40 @@
+# Anchor / Solana
+.anchor/
+target/
+test-ledger/
+**/*.rs.bk
+*-keypair.json
+test-wallet.json
+
+# Node / Dependencies
+node_modules/
+dist/
+build/
+.yarn/
+yarn-error.log*
+npm-debug.log*
+
+# Next.js
+app/.next/
+app/out/
+app/next-env.d.ts
+*.tsbuildinfo
+
+# Environment Variables
+.env
+.env.*
+!.env.example
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project Specific Logs/Temp
+*.txt
+*.log
+orchestrator_sync_report.md
+黑客松区块链开发AI辅助策略.md
+
