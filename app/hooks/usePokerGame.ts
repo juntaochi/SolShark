@@ -924,11 +924,15 @@ export function usePokerGame() {
                   freshGame.players[i].authority ===
                   wallet.publicKey?.toBase58()
                 ) {
+                  const isolatedSeedKey = `${seedStorageKey}:player:${wallet.publicKey?.toBase58()}`;
+                  localStorage.setItem(isolatedSeedKey, bytesToHex(seedBytes));
                   localStorage.setItem(
                     `${seedStorageKey}:slot${i}`,
                     bytesToHex(seedBytes)
                   );
-                  console.log(`Stored seed for our slot ${i}`);
+                  console.log(
+                    `Stored seed for player ${wallet.publicKey?.toBase58()} at slot ${i}`
+                  );
                   break;
                 }
               }
