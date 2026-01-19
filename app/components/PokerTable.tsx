@@ -214,8 +214,9 @@ export const PokerTable: React.FC<PokerTableProps> = ({
 
           const isCurrentTurn = game.turnIndex === idx;
           const hasCards =
-            (player.revealedHand && player.revealedHand[0] !== 255) ||
-            player.handCommitment !== null;
+            game.gameState > 0 &&
+            ((player.revealedHand && player.revealedHand[0] !== 255) ||
+              player.handCommitment !== null);
 
           return (
             <motion.div

@@ -1232,14 +1232,42 @@ export function usePokerGame() {
     } catch (err: any) {
       console.error("CRITICAL: Start game failed!", err);
       // Diagnostic logging for Anchor 0.32 bundled error bug
-      if (err.message?.includes("Unknown action")) {
-        console.error(
-          "Caught masked Anchor 0.32 error. High probability of on-chain failure."
-        );
-        console.dir(err);
-        if (err.logs) console.error("Error Logs:", err.logs);
+      let errorMsg = err.message || "Failed to start game";
+
+      if (err.message?.includes("Unknown action") || err.logs) {
+        console.error("DEBUG: On-chain transaction logs detected.");
+        if (err.logs) {
+          console.error("Detailed Logs:", err.logs);
+          // Look for specific poker errors in logs
+          const logStr = err.logs.join(" ");
+          if (logStr.includes("SeedNotRevealed"))
+            errorMsg =
+              "Critical: Server seed not revealed. Try refreshing host page.";
+          if (logStr.includes("ClientSeedMismatch"))
+            errorMsg =
+              "Critical: Client seed mismatch. Re-joining recommended.";
+          if (logStr.includes("NotEnoughPlayers"))
+            errorMsg = "Not enough players are ready.";
+          if (logStr.includes("MissingClientCommitment"))
+            errorMsg = "A player hasn't committed their seed yet.";
+          if (logStr.includes("GameInProgress"))
+            errorMsg = "The game is already in progress.";
+          if (logStr.includes("NotHost"))
+            errorMsg = "Only the table host can start the game.";
+          if (logStr.includes("Unauthorized"))
+            errorMsg = "Unauthorized action.";
+
+          if (logStr.includes("0x17cf"))
+            errorMsg = "Error: Server seed not revealed.";
+          if (logStr.includes("0x17d1"))
+            errorMsg = "Error: Client seed mismatch.";
+          if (logStr.includes("0x17bf"))
+            errorMsg = "Error: Not enough players.";
+          if (logStr.includes("0x17cf"))
+            errorMsg = "Error: Missing client commitment.";
+        }
       }
-      setError(err.message || "Failed to start game");
+      setError(errorMsg);
       throw err;
     } finally {
       setLoading(false);
