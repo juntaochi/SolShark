@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
-use solana_program::hash::hash;
+use solana_program::keccak;
 
 declare_id!("K9CWF1m5J677Eu2DtJHpGL8yc8jvpoqwQXga53qH4hj");
 
@@ -17,48 +17,46 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         game.table_id = table_id;
         game.dealer = ctx.accounts.signer.key();
+        game.mint = ctx.accounts.mint.key();
+        game.pots = Vec::new();
+        game.turn_index = 0;
+        game.community_cards = Vec::new();
+        game.players = [Player::default(); 6];
         game.server_seed_hash = server_seed_hash;
         game.revealed_seed = None;
-        game.client_seed_commitments = [None; 6];
-        game.pot = 0;
-        game.turn_index = 0;
-        game.game_state = 0; // 0 = Waiting to Start
+        game.street = Street::Waiting;
         game.last_action_timestamp = Clock::get()?.unix_timestamp;
-        game.mint = ctx.accounts.mint.key();
-        require!(rake_bps <= 10_000, PokerError::InvalidRakeBps);
+        game.deck_index = 0;
         game.rake_bps = rake_bps;
-        // Initialize players logic is handled by Default trait
+        game.betting_round = BettingRound::default();
+
+        for i in 0..6 {
+            game.client_seed_commitments[i] = None;
+        }
+
         Ok(())
     }
 
     pub fn join_game(
         ctx: Context<JoinGame>,
-        name: String,
+        _name: String,
         buy_in: u64,
         session_key: Option<Pubkey>,
     ) -> Result<()> {
         let game = &mut ctx.accounts.game;
-        let player = &mut ctx.accounts.player;
-        let _ = name;
+        let player = &ctx.accounts.player;
 
-        // Check if game is in "Waiting" state
-        require!(game.game_state == 0, PokerError::GameInProgress);
-
-        // Check buy-in is positive
-        require!(buy_in > 0, PokerError::BuyInOutOfRange);
         require!(
             ctx.accounts.mint.key() == game.mint,
             PokerError::InvalidMint
         );
 
-        // Check if player already joined (prevent duplicates)
         for i in 0..6 {
             if game.players[i].authority == player.key() && game.players[i].status != 0 {
                 return Err(PokerError::AlreadyJoined.into());
             }
         }
 
-        // Transfer SPL tokens from player to vault PDA
         let transfer_ctx = CpiContext::new(
             ctx.accounts.token_program.to_account_info(),
             Transfer {
@@ -69,16 +67,13 @@ pub mod on_chain_poker {
         );
         token::transfer(transfer_ctx, buy_in)?;
 
-        // Find empty slot and register player
         let mut joined = false;
         for i in 0..6 {
             if game.players[i].status == 0 {
-                // 0 = Inactive
                 game.players[i].authority = player.key();
                 game.players[i].chips = buy_in;
-                game.players[i].status = 1; // 1 = Active
+                game.players[i].status = 1;
                 game.players[i].session_key = session_key;
-                // game.players[i].name = name; // If we added name later
                 game.client_seed_commitments[i] = None;
                 joined = true;
                 break;
@@ -86,20 +81,12 @@ pub mod on_chain_poker {
         }
 
         require!(joined, PokerError::GameFull);
-        msg!(
-            "Player joined: {} with Session Key: {:?}",
-            player.key(),
-            session_key
-        );
-
         Ok(())
     }
 
     pub fn commit_client_seed(ctx: Context<CommitClientSeed>, commitment: [u8; 32]) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let player_key = ctx.accounts.player.key();
-
-        require!(game.game_state == 0, PokerError::GameInProgress);
 
         let mut stored = false;
         for i in 0..6 {
@@ -125,7 +112,6 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let host = &ctx.accounts.host;
 
-        // Only host or host's session key can reveal
         let is_authorized_host = game.dealer == host.key()
             || game
                 .players
@@ -133,7 +119,7 @@ pub mod on_chain_poker {
                 .any(|p| p.authority == game.dealer && p.session_key == Some(host.key()));
         require!(is_authorized_host, PokerError::NotHost);
 
-        let computed_hash = hash(&server_seed).to_bytes();
+        let computed_hash = keccak::hash(&server_seed).to_bytes();
         require!(
             computed_hash == game.server_seed_hash,
             PokerError::ServerSeedHashMismatch
@@ -143,11 +129,9 @@ pub mod on_chain_poker {
         Ok(())
     }
 
-    // Temporary instruction for verification
     pub fn test_shuffle(ctx: Context<TestShuffle>, seed_bytes: [u8; 32]) -> Result<()> {
         let game = &mut ctx.accounts.game;
         game.shuffle(seed_bytes);
-        msg!("Deck shuffled with seed: {:?}", seed_bytes);
         Ok(())
     }
 
@@ -155,41 +139,57 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let player_pubkey = ctx.accounts.player.key();
 
-        // Find the player in the game
+        let mut max_current_bet = 0u64;
+        for i in 0..6 {
+            if game.players[i].status == 1 {
+                max_current_bet = max_current_bet.max(game.players[i].current_bet);
+            }
+        }
+
         let mut player_found = false;
         for i in 0..6 {
             if (game.players[i].authority == player_pubkey
                 || game.players[i].session_key == Some(player_pubkey))
                 && game.players[i].status == 1
             {
-                // Check if player has enough chips
                 require!(
                     game.players[i].chips >= amount,
                     PokerError::InsufficientChips
                 );
 
-                // Deduct chips from player
+                let new_bet_total = game.players[i]
+                    .current_bet
+                    .checked_add(amount)
+                    .ok_or(PokerError::Overflow)?;
+
+                let raise_amount = new_bet_total.saturating_sub(max_current_bet);
+
+                if raise_amount > 0 {
+                    let min_raise = if game.betting_round.last_raise_amount > 0 {
+                        game.betting_round.last_raise_amount
+                    } else {
+                        1
+                    };
+
+                    require!(raise_amount >= min_raise, PokerError::RaiseTooSmall);
+
+                    game.betting_round.last_raise_amount = raise_amount;
+                    game.betting_round.current_bet = new_bet_total;
+                    game.betting_round.raise_count =
+                        game.betting_round.raise_count.saturating_add(1);
+                    game.reset_action_queue();
+                } else {
+                    require!(new_bet_total >= max_current_bet, PokerError::BetTooSmall);
+                }
+
                 game.players[i].chips = game.players[i]
                     .chips
                     .checked_sub(amount)
                     .ok_or(PokerError::InsufficientChips)?;
 
-                // Add to current bet
-                game.players[i].current_bet = game.players[i]
-                    .current_bet
-                    .checked_add(amount)
-                    .ok_or(PokerError::Overflow)?;
-
-                // Add to pot
-                game.pot = game.pot.checked_add(amount).ok_or(PokerError::Overflow)?;
+                game.players[i].current_bet = new_bet_total;
 
                 player_found = true;
-                msg!(
-                    "Player index {} bet {} chips (Signer: {})",
-                    i,
-                    amount,
-                    player_pubkey
-                );
                 break;
             }
         }
@@ -209,9 +209,8 @@ pub mod on_chain_poker {
                 || game.players[i].session_key == Some(player_pubkey))
                 && game.players[i].status == 1
             {
-                game.players[i].status = 2; // 2 = Folded
+                game.players[i].status = 2;
                 player_found = true;
-                msg!("Player index {} folded (Signer: {})", i, player_pubkey);
                 break;
             }
         }
@@ -224,7 +223,6 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let player_pubkey = ctx.accounts.player.key();
 
-        // Find max bet among active players
         let mut max_bet = 0u64;
         for i in 0..6 {
             if game.players[i].status == 1 {
@@ -232,7 +230,6 @@ pub mod on_chain_poker {
             }
         }
 
-        // Find player and match bet
         let mut player_found = false;
         for i in 0..6 {
             if (game.players[i].authority == player_pubkey
@@ -248,15 +245,6 @@ pub mod on_chain_poker {
                     );
                     game.players[i].chips -= call_amount;
                     game.players[i].current_bet += call_amount;
-                    game.pot += call_amount;
-                    msg!(
-                        "Player index {} called {} (Signer: {})",
-                        i,
-                        call_amount,
-                        player_pubkey
-                    );
-                } else {
-                    msg!("Player index {} checked (Signer: {})", i, player_pubkey);
                 }
 
                 player_found = true;
@@ -272,14 +260,11 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let signer_key = ctx.accounts.signer.key();
 
-        // Authorization check: either host or current player (wallet or session key)
         let mut is_authorized = false;
 
-        // 1. Check if host (main wallet)
         if game.dealer == signer_key {
             is_authorized = true;
         }
-        // 2. Check if host's session key
         if !is_authorized {
             for i in 0..6 {
                 if game.players[i].authority == game.dealer
@@ -290,7 +275,6 @@ pub mod on_chain_poker {
                 }
             }
         }
-        // 3. Check if current player (wallet or session key)
         if !is_authorized {
             let p = &game.players[game.turn_index as usize];
             if p.authority == signer_key || p.session_key == Some(signer_key) {
@@ -301,7 +285,6 @@ pub mod on_chain_poker {
         require!(is_authorized, PokerError::Unauthorized);
 
         game.advance_turn();
-        msg!("Turn advanced to player index {}", game.turn_index);
         Ok(())
     }
 
@@ -309,7 +292,6 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let current_time = Clock::get()?.unix_timestamp;
 
-        // Timeout threshold: 30 seconds
         require!(
             current_time
                 .checked_sub(game.last_action_timestamp)
@@ -318,29 +300,21 @@ pub mod on_chain_poker {
             PokerError::NotTimedOut
         );
 
-        // Force current player to fold
         let current_turn = game.turn_index as usize;
         if game.players[current_turn].status == 1 {
-            game.players[current_turn].status = 2; // 2 = Folded
-            msg!(
-                "Player {} timed out and folded",
-                game.players[current_turn].authority
-            );
+            game.players[current_turn].status = 2;
         }
 
-        // Advance turn
         game.advance_turn();
         game.last_action_timestamp = current_time;
 
         Ok(())
     }
 
-    /// Host starts the game when 2+ players have joined
     pub fn start_game(ctx: Context<StartGame>, client_seeds: [[u8; 32]; 6]) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let host = &ctx.accounts.host;
 
-        // Only host or host's session key can start
         let is_authorized_host = game.dealer == host.key()
             || game
                 .players
@@ -348,21 +322,18 @@ pub mod on_chain_poker {
                 .any(|p| p.authority == game.dealer && p.session_key == Some(host.key()));
         require!(is_authorized_host, PokerError::NotHost);
 
-        // Game must be in Waiting state
-        require!(game.game_state == 0, PokerError::GameInProgress);
+        require!(game.street == Street::Waiting, PokerError::GameInProgress);
 
         let server_seed = game.revealed_seed.ok_or(PokerError::SeedNotRevealed)?;
 
-        // Count active players
         let active_count = game.players.iter().filter(|p| p.status == 1).count();
         require!(active_count >= 2, PokerError::NotEnoughPlayers);
 
-        // Verify commitments and combine seeds
         for i in 0..6 {
             if game.players[i].status == 1 {
                 let commitment =
                     game.client_seed_commitments[i].ok_or(PokerError::MissingClientCommitment)?;
-                let provided_hash = hash(&client_seeds[i]).to_bytes();
+                let provided_hash = keccak::hash(&client_seeds[i]).to_bytes();
                 require!(commitment == provided_hash, PokerError::ClientSeedMismatch);
             }
         }
@@ -373,13 +344,11 @@ pub mod on_chain_poker {
             seed_material.extend_from_slice(seed);
         }
         seed_material.extend_from_slice(game.key().as_ref());
-        let final_seed = hash(&seed_material).to_bytes();
+        let final_seed = keccak::hash(&seed_material).to_bytes();
 
-        // Shuffle the deck
         game.shuffle(final_seed);
         game.deck_index = 0;
 
-        // Deal 2 cards to each active player (commitment-based for privacy)
         for i in 0..6 {
             if game.players[i].status == 1 {
                 let card1 = game.deck[game.deck_index as usize];
@@ -387,8 +356,6 @@ pub mod on_chain_poker {
                 let card2 = game.deck[game.deck_index as usize];
                 game.deck_index += 1;
 
-                // Generate deterministic salt from game key + player index + deck position
-                // This allows the player to reconstruct their salt for reveal
                 let salt_material = [
                     game.key().as_ref(),
                     &[i as u8],
@@ -396,12 +363,11 @@ pub mod on_chain_poker {
                     &final_seed[..8],
                 ]
                 .concat();
-                let salt = hash(&salt_material).to_bytes();
+                let salt = keccak::hash(&salt_material).to_bytes();
 
-                // Store commitment: hash(card1 || card2 || salt[0..8])
                 let commit_material = [&[card1, card2][..], &salt[0..8]].concat();
-                game.players[i].hand_commitment = Some(hash(&commit_material).to_bytes());
-                game.players[i].revealed_hand = [255, 255]; // hidden until showdown
+                game.players[i].hand_commitment = Some(keccak::hash(&commit_material).to_bytes());
+                game.players[i].revealed_hand = [255, 255];
 
                 emit!(PlayerCardsDealt {
                     game: game.key(),
@@ -411,26 +377,21 @@ pub mod on_chain_poker {
                     salt: salt[0..8].try_into().unwrap(),
                 });
             } else {
-                // Mark empty hands
                 game.players[i].hand_commitment = None;
                 game.players[i].revealed_hand = [255, 255];
             }
         }
 
-        // Transition to PreFlop
-        game.game_state = 1;
+        game.street = Street::PreFlop;
         game.last_action_timestamp = Clock::get()?.unix_timestamp;
 
-        msg!("Game started with {} players", active_count);
         Ok(())
     }
 
-    /// Player leaves the game and cashes out remaining chips
     pub fn leave_game(ctx: Context<LeaveGame>) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let player = &ctx.accounts.player;
 
-        // Find player and get their chips
         let mut chips_to_return: u64 = 0;
         let mut player_found = false;
         require!(
@@ -442,7 +403,6 @@ pub mod on_chain_poker {
             if game.players[i].authority == player.key() && game.players[i].status != 0 {
                 chips_to_return = game.players[i].chips;
 
-                // Reset player slot
                 game.players[i].status = 0;
                 game.players[i].chips = 0;
                 game.players[i].current_bet = 0;
@@ -458,42 +418,27 @@ pub mod on_chain_poker {
 
         require!(player_found, PokerError::PlayerNotFound);
 
-        // If leaving player is the host, transfer to next active player
         if game.dealer == player.key() {
             let mut new_host_found = false;
             for j in 0..6 {
                 if game.players[j].status == 1 && game.players[j].authority != Pubkey::default() {
                     game.dealer = game.players[j].authority;
-                    msg!("Host transferred to {}", game.dealer);
                     new_host_found = true;
                     break;
                 }
             }
-            // If no active players, try sitting out players
             if !new_host_found {
                 for j in 0..6 {
                     if game.players[j].status == 3 && game.players[j].authority != Pubkey::default()
                     {
                         game.dealer = game.players[j].authority;
-                        msg!("Host transferred to sitting out player {}", game.dealer);
                         break;
                     }
                 }
             }
         }
 
-        // Transfer SPL tokens back to player with rake (if applicable)
         if chips_to_return > 0 {
-            // Set rake_bps to 0 when using rake-free mints such as SHARK
-            let rake_bps: u64 = game.rake_bps.into();
-            let rake_amount = chips_to_return
-                .checked_mul(rake_bps)
-                .ok_or(PokerError::Overflow)?
-                / 10_000;
-            let payout = chips_to_return
-                .checked_sub(rake_amount)
-                .ok_or(PokerError::Overflow)?;
-
             let vault_bump = ctx.bumps.vault_authority;
             let game_key = game.key();
             let bump_array = [vault_bump];
@@ -509,18 +454,17 @@ pub mod on_chain_poker {
                 },
                 signers,
             );
-            token::transfer(transfer_ctx, payout)?;
+            token::transfer(transfer_ctx, chips_to_return)?;
         }
 
-        msg!(
-            "Player {} left with {} tokens",
-            player.key(),
-            chips_to_return
-        );
+        let active_count = game.players.iter().filter(|p| p.status != 0).count();
+        if active_count <= 1 {
+            game.street = Street::Waiting;
+        }
+
         Ok(())
     }
 
-    /// Player sits out (temporarily away)
     pub fn sit_out(ctx: Context<SitOut>) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let player_pubkey = ctx.accounts.player.key();
@@ -532,23 +476,18 @@ pub mod on_chain_poker {
             {
                 let current_status = game.players[i].status;
 
-                // Only Active (1) or Folded (2) players can sit out
                 require!(
                     current_status == 1 || current_status == 2,
                     PokerError::InvalidPlayerStatus
                 );
 
-                // Change status to SittingOut
                 game.players[i].status = 3;
                 game.players[i].sit_out_timestamp = current_time;
 
-                // If game is in progress and it was this player's turn, advance it
-                if game.game_state != 0 && game.turn_index == i as u8 {
-                    msg!("Player sat out during their turn. Advancing turn.");
+                if game.street != Street::Waiting && game.turn_index == i as u8 {
                     game.advance_turn();
                 }
 
-                msg!("Player {} is now sitting out", player_pubkey);
                 return Ok(());
             }
         }
@@ -556,7 +495,6 @@ pub mod on_chain_poker {
         Err(PokerError::PlayerNotFound.into())
     }
 
-    /// Player returns from sitting out
     pub fn sit_in(ctx: Context<SitIn>) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let player_pubkey = ctx.accounts.player.key();
@@ -566,8 +504,7 @@ pub mod on_chain_poker {
                 || game.players[i].session_key == Some(player_pubkey))
                 && game.players[i].status == 3
             {
-                game.players[i].status = 1; // 1 = Active
-                msg!("Player index {} is back (Signer: {})", i, player_pubkey);
+                game.players[i].status = 1;
                 return Ok(());
             }
         }
@@ -575,28 +512,21 @@ pub mod on_chain_poker {
         Err(PokerError::PlayerNotFound.into())
     }
 
-    /// Close the game account and reclaim rent (host only)
-    /// Use this to clean up old/incompatible game accounts
     pub fn close_game(ctx: Context<CloseGame>) -> Result<()> {
         let game = &ctx.accounts.game;
         let host = &ctx.accounts.host;
 
-        // Only host can close
         require!(game.dealer == host.key(), PokerError::NotHost);
 
-        // Check no active players with chips (prevent rug)
         for i in 0..6 {
             if game.players[i].status != 0 && game.players[i].chips > 0 {
                 return Err(PokerError::PlayersStillInGame.into());
             }
         }
 
-        msg!("Game closed by host {}", host.key());
         Ok(())
     }
 
-    /// Player reveals their hand during showdown
-    /// Players must provide the original cards and salt that match their commitment
     pub fn reveal_hand(
         ctx: Context<RevealHand>,
         card1: u8,
@@ -606,33 +536,29 @@ pub mod on_chain_poker {
         let game = &mut ctx.accounts.game;
         let player_key = ctx.accounts.player.key();
 
-        // Must be in showdown phase (game_state == 5)
-        require!(game.game_state == 5, PokerError::NotShowdownPhase);
+        require!(
+            game.street == Street::Showdown,
+            PokerError::NotShowdownPhase
+        );
 
-        // Find player and verify commitment
         for i in 0..6 {
             if (game.players[i].authority == player_key
                 || game.players[i].session_key == Some(player_key))
                 && game.players[i].status == 1
             {
-                // Get stored commitment
                 let commitment = game.players[i]
                     .hand_commitment
                     .ok_or(PokerError::NoHandToReveal)?;
 
-                // Verify: hash(card1 || card2 || salt) == commitment
                 let reveal_material = [&[card1, card2][..], &salt[..]].concat();
-                let computed_commitment = hash(&reveal_material).to_bytes();
+                let computed_commitment = keccak::hash(&reveal_material).to_bytes();
 
                 require!(
                     commitment == computed_commitment,
                     PokerError::HandRevealMismatch
                 );
 
-                // Store revealed cards
                 game.players[i].revealed_hand = [card1, card2];
-
-                msg!("Player {} revealed hand: {} {}", player_key, card1, card2);
                 return Ok(());
             }
         }
@@ -640,8 +566,6 @@ pub mod on_chain_poker {
         Err(PokerError::PlayerNotFound.into())
     }
 
-    /// Anyone can force a player to leave if they've been sitting out > 5 minutes
-    /// The player's chips are transferred back to their token account
     pub fn force_leave(ctx: Context<ForceLeave>, player_index: u8) -> Result<()> {
         let game = &mut ctx.accounts.game;
         let current_time = Clock::get()?.unix_timestamp;
@@ -650,18 +574,14 @@ pub mod on_chain_poker {
 
         let target_player = &game.players[player_index as usize];
 
-        // Must be sitting out (status == 3)
         require!(target_player.status == 3, PokerError::PlayerNotSittingOut);
 
-        // Must have been sitting out for > 5 minutes (300 seconds)
         let sit_out_duration = current_time - target_player.sit_out_timestamp;
         require!(sit_out_duration > 300, PokerError::SitOutNotExpired);
 
-        // Get chips to return
         let chips_to_return = game.players[player_index as usize].chips;
         let target_authority = game.players[player_index as usize].authority;
 
-        // Verify token account belongs to the target player
         require!(
             ctx.accounts.target_player_token_account.owner == target_authority,
             PokerError::InvalidTokenOwner
@@ -671,7 +591,6 @@ pub mod on_chain_poker {
             PokerError::InvalidMint
         );
 
-        // Reset player slot
         game.players[player_index as usize].status = 0;
         game.players[player_index as usize].chips = 0;
         game.players[player_index as usize].current_bet = 0;
@@ -681,18 +600,15 @@ pub mod on_chain_poker {
         game.players[player_index as usize].authority = Pubkey::default();
         game.client_seed_commitments[player_index as usize] = None;
 
-        // Transfer host if needed
         if game.dealer == target_authority {
             for j in 0..6 {
                 if game.players[j].status == 1 && game.players[j].authority != Pubkey::default() {
                     game.dealer = game.players[j].authority;
-                    msg!("Host transferred to {}", game.dealer);
                     break;
                 }
             }
         }
 
-        // Transfer chips back to target player's token account
         if chips_to_return > 0 {
             let vault_bump = ctx.bumps.vault_authority;
             let game_key = game.key();
@@ -712,11 +628,11 @@ pub mod on_chain_poker {
             token::transfer(transfer_ctx, chips_to_return)?;
         }
 
-        msg!(
-            "Player {} force-kicked after {} seconds sitting out",
-            target_authority,
-            sit_out_duration
-        );
+        let active_count = game.players.iter().filter(|p| p.status != 0).count();
+        if active_count <= 1 {
+            game.street = Street::Waiting;
+        }
+
         Ok(())
     }
 }
@@ -725,10 +641,10 @@ pub mod on_chain_poker {
 #[instruction(table_id: String)]
 pub struct Initialize<'info> {
     #[account(
-        init, 
-        payer = signer, 
-        space = 8 + Game::MAX_SIZE,
-        seeds = [b"game", table_id.as_bytes()], 
+        init,
+        payer = signer,
+        space = Game::MAX_SIZE,
+        seeds = [b"game", table_id.as_bytes()],
         bump
     )]
     pub game: Box<Account<'info, Game>>,
@@ -743,13 +659,9 @@ pub struct JoinGame<'info> {
     #[account(
         mut,
         seeds = [b"game", game.table_id.as_bytes()],
-        bump,
-        realloc = 8 + Game::MAX_SIZE,
-        realloc::payer = player,
-        realloc::zero = false,
+        bump
     )]
     pub game: Box<Account<'info, Game>>,
-    #[account(constraint = mint.key() == game.mint)]
     pub mint: Account<'info, Mint>,
     #[account(mut)]
     pub player: Signer<'info>,
@@ -765,7 +677,7 @@ pub struct JoinGame<'info> {
         seeds = [b"vault", game.key().as_ref(), mint.key().as_ref()],
         bump,
         token::mint = mint,
-        token::authority = vault_authority
+        token::authority = vault_authority,
     )]
     pub vault: Account<'info, TokenAccount>,
     /// CHECK: PDA authority for the vault
@@ -780,12 +692,7 @@ pub struct JoinGame<'info> {
 
 #[derive(Accounts)]
 pub struct CommitClientSeed<'info> {
-    #[account(
-        mut,
-        realloc = 8 + Game::MAX_SIZE,
-        realloc::payer = player,
-        realloc::zero = false,
-    )]
+    #[account(mut)]
     pub game: Box<Account<'info, Game>>,
     #[account(mut)]
     pub player: Signer<'info>,
@@ -794,12 +701,7 @@ pub struct CommitClientSeed<'info> {
 
 #[derive(Accounts)]
 pub struct RevealSeed<'info> {
-    #[account(
-        mut,
-        realloc = 8 + Game::MAX_SIZE,
-        realloc::payer = host,
-        realloc::zero = false,
-    )]
+    #[account(mut)]
     pub game: Box<Account<'info, Game>>,
     #[account(mut)]
     pub host: Signer<'info>,
@@ -898,10 +800,11 @@ pub struct ForceLeave<'info> {
     pub game: Box<Account<'info, Game>>,
     /// Caller can be anyone - no signer constraint needed for the target player
     pub caller: Signer<'info>,
-    #[account(constraint = mint.key() == game.mint)]
     pub mint: Account<'info, Mint>,
-    /// The target player's token account to receive their chips
-    #[account(mut)]
+    #[account(
+        mut,
+        constraint = target_player_token_account.mint == mint.key()
+    )]
     pub target_player_token_account: Account<'info, TokenAccount>,
     #[account(
         mut,
@@ -921,31 +824,6 @@ pub struct ForceLeave<'info> {
 }
 
 #[derive(Accounts)]
-pub struct CloseGame<'info> {
-    #[account(
-        mut,
-        close = host,
-        seeds = [b"game", game.table_id.as_bytes()],
-        bump
-    )]
-    pub game: Box<Account<'info, Game>>,
-    #[account(mut)]
-    pub host: Signer<'info>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct RevealHand<'info> {
-    #[account(
-        mut,
-        seeds = [b"game", game.table_id.as_bytes()],
-        bump
-    )]
-    pub game: Box<Account<'info, Game>>,
-    pub player: Signer<'info>,
-}
-
-#[derive(Accounts)]
 pub struct SitOut<'info> {
     #[account(mut)]
     pub game: Box<Account<'info, Game>>,
@@ -959,11 +837,62 @@ pub struct SitIn<'info> {
     pub player: Signer<'info>,
 }
 
+#[derive(Accounts)]
+pub struct RevealHand<'info> {
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+    pub player: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CloseGame<'info> {
+    #[account(
+        mut,
+        close = host,
+        seeds = [b"game", game.table_id.as_bytes()],
+        bump
+    )]
+    pub game: Box<Account<'info, Game>>,
+    #[account(mut)]
+    pub host: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq)]
+pub enum Street {
+    Waiting,
+    PreFlop,
+    Flop,
+    Turn,
+    River,
+    Showdown,
+}
+
+impl Default for Street {
+    fn default() -> Self {
+        Street::Waiting
+    }
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default)]
+pub struct BettingRound {
+    pub min_raise: u64,
+    pub last_raise_amount: u64,
+    pub current_bet: u64,
+    pub raise_count: u8,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct Pot {
+    pub amount: u64,
+    pub eligible_players: Vec<u8>,
+}
+
 #[account]
 pub struct Game {
     pub table_id: String,
     pub dealer: Pubkey,
-    pub pot: u64,
+    pub pots: Vec<Pot>,
     pub turn_index: u8,
     pub community_cards: Vec<u8>,
     pub deck: [u8; 52],
@@ -971,11 +900,12 @@ pub struct Game {
     pub server_seed_hash: [u8; 32],
     pub revealed_seed: Option<[u8; 32]>,
     pub client_seed_commitments: [Option<[u8; 32]>; 6],
-    pub game_state: u8, // 0=Waiting, 1=PreFlop, 2=Flop, 3=Turn, 4=River, 5=Showdown
+    pub street: Street, // Current betting street
     pub last_action_timestamp: i64,
     pub deck_index: u8, // Next card position to deal from
     pub mint: Pubkey,   // SPL token mint for this table
     pub rake_bps: u16,  // Rake in basis points (0-10_000)
+    pub betting_round: BettingRound,
 }
 
 impl Game {
@@ -994,31 +924,23 @@ impl Game {
         + 1
         + 32
         + 2
+        + (8 + 8 + 8 + 1)
         + 100; // Added buffer for safety
 
     pub fn shuffle(&mut self, seed_bytes: [u8; 32]) {
-        // 1. Initialize logic deck if empty/sequential
         if self.deck[0] == 0 && self.deck[1] == 0 {
             for i in 0..52 {
                 self.deck[i] = i as u8;
             }
         }
 
-        // 2. Linear Congruential Generator (LCG) Context
-        // Using constants from Knuth/MMIX for 64-bit
         let mut seed = u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap());
         let a: u64 = 6364136223846793005;
         let c: u64 = 1442695040888963407;
 
-        // 3. Fisher-Yates Shuffle
         for i in (1..52).rev() {
-            // Generate next pseudo-random number
             seed = seed.wrapping_mul(a).wrapping_add(c);
-
-            // Map to range [0, i+1)
             let j = (seed % ((i + 1) as u64)) as usize;
-
-            // Swap
             let temp = self.deck[i];
             self.deck[i] = self.deck[j];
             self.deck[j] = temp;
@@ -1026,16 +948,217 @@ impl Game {
     }
 
     pub fn advance_turn(&mut self) {
-        // Increment turn index
         self.turn_index = (self.turn_index + 1) % 6;
-
-        // Skip folded players (status 2) or inactive players (status 0)
         let mut skipped = 0;
         while self.players[self.turn_index as usize].status != 1 && skipped < 6 {
             self.turn_index = (self.turn_index + 1) % 6;
             skipped += 1;
         }
     }
+
+    pub fn reset_action_queue(&mut self) {
+        self.turn_index = 0;
+        let mut skipped = 0;
+        while self.players[self.turn_index as usize].status != 1 && skipped < 6 {
+            self.turn_index = (self.turn_index + 1) % 6;
+            skipped += 1;
+        }
+    }
+
+    pub fn collect_bets_into_pots(&mut self) {
+        let mut temp_pots: Vec<Pot> = Vec::new();
+        let mut remaining_bets: [(u8, u64); 6] = [(0, 0); 6];
+
+        for i in 0..6 {
+            if self.players[i].status != 0 && self.players[i].current_bet > 0 {
+                remaining_bets[i] = (i as u8, self.players[i].current_bet);
+            }
+        }
+
+        while remaining_bets.iter().any(|(_, bet)| *bet > 0) {
+            let min_bet = remaining_bets
+                .iter()
+                .filter(|(_, bet)| *bet > 0)
+                .map(|(_, bet)| *bet)
+                .min()
+                .unwrap_or(0);
+
+            if min_bet == 0 {
+                break;
+            }
+
+            let mut pot_amount = 0u64;
+            let mut eligible: Vec<u8> = Vec::new();
+
+            for i in 0..6 {
+                if remaining_bets[i].1 > 0 {
+                    pot_amount += min_bet;
+                    remaining_bets[i].1 -= min_bet;
+                    eligible.push(i as u8);
+                }
+            }
+
+            if pot_amount > 0 {
+                temp_pots.push(Pot {
+                    amount: pot_amount,
+                    eligible_players: eligible,
+                });
+            }
+        }
+
+        for i in 0..6 {
+            self.players[i].current_bet = 0;
+        }
+
+        self.pots.extend(temp_pots);
+    }
+
+    pub fn award_pots(&mut self) -> Vec<(u8, u64)> {
+        let mut awards: Vec<(u8, u64)> = Vec::new();
+
+        for pot in self.pots.iter() {
+            if pot.eligible_players.is_empty() {
+                continue;
+            }
+
+            let mut best_rank = u32::MAX;
+            let mut winners: Vec<u8> = Vec::new();
+
+            for &player_idx in pot.eligible_players.iter() {
+                let player = &self.players[player_idx as usize];
+
+                if player.status != 1 || player.revealed_hand == [255, 255] {
+                    continue;
+                }
+
+                let rank = evaluate_hand(player.revealed_hand, &self.community_cards);
+
+                if rank < best_rank {
+                    best_rank = rank;
+                    winners.clear();
+                    winners.push(player_idx);
+                } else if rank == best_rank {
+                    winners.push(player_idx);
+                }
+            }
+
+            if !winners.is_empty() {
+                let share = pot.amount / winners.len() as u64;
+                let remainder = pot.amount % winners.len() as u64;
+
+                for (i, &winner_idx) in winners.iter().enumerate() {
+                    let award = if i == 0 { share + remainder } else { share };
+                    self.players[winner_idx as usize].chips += award;
+                    awards.push((winner_idx, award));
+                }
+            }
+        }
+
+        self.pots.clear();
+        awards
+    }
+}
+
+fn evaluate_hand(hole_cards: [u8; 2], community: &Vec<u8>) -> u32 {
+    if community.len() < 5 {
+        return u32::MAX;
+    }
+
+    let mut all_cards = Vec::with_capacity(7);
+    all_cards.push(hole_cards[0]);
+    all_cards.push(hole_cards[1]);
+    all_cards.extend_from_slice(&community[..5.min(community.len())]);
+
+    let mut best_rank = u32::MAX;
+
+    for combo in combinations_7_choose_5(&all_cards) {
+        let rank = evaluate_5_card_hand(&combo);
+        if rank < best_rank {
+            best_rank = rank;
+        }
+    }
+
+    best_rank
+}
+
+fn combinations_7_choose_5(cards: &[u8]) -> Vec<[u8; 5]> {
+    let mut result = Vec::new();
+
+    for i in 0..cards.len() {
+        for j in (i + 1)..cards.len() {
+            for k in (j + 1)..cards.len() {
+                for l in (k + 1)..cards.len() {
+                    for m in (l + 1)..cards.len() {
+                        result.push([cards[i], cards[j], cards[k], cards[l], cards[m]]);
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+fn evaluate_5_card_hand(cards: &[u8; 5]) -> u32 {
+    let mut ranks = [0u8; 5];
+    let mut suits = [0u8; 5];
+
+    for i in 0..5 {
+        ranks[i] = cards[i] % 13;
+        suits[i] = cards[i] / 13;
+    }
+
+    ranks.sort_unstable();
+
+    let is_flush = suits[0] == suits[1]
+        && suits[1] == suits[2]
+        && suits[2] == suits[3]
+        && suits[3] == suits[4];
+
+    let is_straight = if ranks == [0, 1, 2, 3, 12] {
+        true
+    } else {
+        ranks[4] - ranks[0] == 4
+            && ranks[1] - ranks[0] == 1
+            && ranks[2] - ranks[0] == 2
+            && ranks[3] - ranks[0] == 3
+    };
+
+    let mut rank_counts = [0u8; 13];
+    for &rank in ranks.iter() {
+        rank_counts[rank as usize] += 1;
+    }
+
+    let mut counts = [0u8; 5];
+    for &count in rank_counts.iter() {
+        if count > 0 {
+            counts[count as usize] += 1;
+        }
+    }
+
+    let hand_type = if is_straight && is_flush {
+        8
+    } else if counts[4] == 1 {
+        7
+    } else if counts[3] == 1 && counts[2] == 1 {
+        6
+    } else if is_flush {
+        5
+    } else if is_straight {
+        4
+    } else if counts[3] == 1 {
+        3
+    } else if counts[2] == 2 {
+        2
+    } else if counts[2] == 1 {
+        1
+    } else {
+        0
+    };
+
+    let high_card = ranks[4] as u32;
+
+    (8 - hand_type) * 1000 + (12 - high_card)
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default)]
@@ -1044,14 +1167,13 @@ pub struct Player {
     pub chips: u64,
     pub status: u8, // 0=Empty, 1=Active, 2=Folded, 3=SittingOut
     pub current_bet: u64,
-    pub hand_commitment: Option<[u8; 32]>, // hash(card1 || card2 || salt) - hidden until reveal
-    pub revealed_hand: [u8; 2],            // 255 = not revealed yet
-    pub sit_out_timestamp: i64,            // 0 = not sitting out, else = timestamp when sat out
-    pub session_key: Option<Pubkey>,       // Temporary authorized key for gameplay transactions
+    pub hand_commitment: Option<[u8; 32]>,
+    pub revealed_hand: [u8; 2],
+    pub sit_out_timestamp: i64,
+    pub session_key: Option<Pubkey>,
 }
 
 impl Player {
-    // 32 (authority) + 8 (chips) + 1 (status) + 8 (current_bet) + 33 (Option<[u8;32]>) + 2 (revealed_hand) + 8 (sit_out_timestamp) + 33 (Option<Pubkey>)
     pub const SIZE: usize = 32 + 8 + 1 + 8 + 33 + 2 + 8 + 33;
 }
 
@@ -1115,10 +1237,12 @@ pub enum PokerError {
     InvalidTokenOwner,
     #[msg("Invalid player status for this action")]
     InvalidPlayerStatus,
+    #[msg("Raise amount is too small (must match or exceed last raise)")]
+    RaiseTooSmall,
+    #[msg("Bet amount is too small")]
+    BetTooSmall,
 }
 
-/// Event emitted when cards are dealt to a player during game start
-/// This allows the client to receive their cards and salt for later reveal
 #[event]
 pub struct PlayerCardsDealt {
     pub game: Pubkey,

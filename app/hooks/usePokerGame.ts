@@ -115,19 +115,36 @@ export interface PlayerState {
   revealedHand: number[]; // [card1, card2] - 255 means no card
 }
 
+export type Street =
+  | { waiting: {} }
+  | { preFlop: {} }
+  | { flop: {} }
+  | { turn: {} }
+  | { river: {} }
+  | { showdown: {} };
+
 export interface GameState {
   dealer: string;
-  pot: number;
+  pots: { amount: number; eligiblePlayers: number[] }[];
   turnIndex: number;
   communityCards: number[];
   deck: number[];
   players: PlayerState[];
-  gameState: number; // 0=Waiting, 1=PreFlop, 2=Flop, 3=Turn, 4=River
+  street: Street;
   deckIndex: number;
   revealedSeed: number[] | null;
   clientSeedCommitments: (number[] | null)[];
   serverSeedHash: number[];
+  bettingRound: {
+    minRaise: number;
+    lastRaiseAmount: number;
+    currentBet: number;
+    raiseCount: number;
+  };
 }
+
+export const isWaiting = (street: Street): boolean => "waiting" in street;
+export const isInProgress = (street: Street): boolean => !("waiting" in street);
 
 export function usePokerGame() {
   const { connection, rpc } = useSolanaRpc();
@@ -178,8 +195,7 @@ export function usePokerGame() {
       return typeof tokenMint === "string"
         ? new PublicKey(tokenMint)
         : tokenMint;
-    } catch (err) {
-      console.warn("Invalid token mint provided:", tokenMint);
+    } catch {
       return null;
     }
   }, []);
@@ -518,7 +534,10 @@ export function usePokerGame() {
 
         const newState: GameState = {
           dealer: gameAccount.dealer.toString(),
-          pot: Number(gameAccount.pot),
+          pots: (gameAccount.pots || []).map((pot: any) => ({
+            amount: Number(pot.amount),
+            eligiblePlayers: Array.from(pot.eligiblePlayers || []),
+          })),
           turnIndex: gameAccount.turnIndex,
           communityCards: Array.from(gameAccount.communityCards || []),
           deck: Array.from(gameAccount.deck),
@@ -532,7 +551,7 @@ export function usePokerGame() {
               : null,
             revealedHand: Array.from(p.revealedHand || [255, 255]),
           })),
-          gameState: gameAccount.gameState,
+          street: gameAccount.street,
           deckIndex: gameAccount.deckIndex || 0,
           revealedSeed: gameAccount.revealedSeed
             ? Array.from(gameAccount.revealedSeed)
@@ -543,13 +562,24 @@ export function usePokerGame() {
             commitment ? Array.from(commitment) : null
           ),
           serverSeedHash: Array.from(gameAccount.serverSeedHash || []),
+          bettingRound: gameAccount.bettingRound || {
+            minRaise: 0,
+            lastRaiseAmount: 0,
+            currentBet: 0,
+            raiseCount: 0,
+          },
         };
         setGame(newState);
         return newState;
       } catch (err: any) {
         console.log("Game not found or error:", err);
-        setGame(null);
-        if (!err.message?.includes("Account does not exist")) {
+
+        if (err.message?.includes("Account does not exist")) {
+          if (!loading) {
+            setGame(null);
+          }
+        } else {
+          setGame(null);
           setError(err.message || "Failed to fetch game");
         }
         return null;
@@ -572,13 +602,6 @@ export function usePokerGame() {
       PROGRAM_ID
     );
 
-    setGamePda(pda);
-    setTableId(newId);
-    localStorage.setItem(
-      `${ACTIVE_TABLE_STORAGE_PREFIX}${wallet.publicKey.toBase58()}`,
-      newId
-    );
-
     setLoading(true);
     setError(null);
     try {
@@ -588,16 +611,27 @@ export function usePokerGame() {
         "PDA:",
         pda.toBase58()
       );
-      // Store the server seed for this table so we can reveal it later
-      const seedRaw = new Uint8Array(32).fill(1); // TODO: Use real random seed
+      // Generate a cryptographically secure random seed for this table
+      const seedRaw = randomSeed();
       const hexSeed = bytesToHex(seedRaw);
-      localStorage.setItem(
-        `${SERVER_SEED_STORAGE_PREFIX}${pda.toBase58()}`,
-        hexSeed
+
+      console.log(
+        "Generated server seed (first 8 bytes):",
+        bytesToHex(seedRaw.slice(0, 8))
       );
+
+      // Store the seed in localStorage so we can reveal it later
+      const storageKey = `${SERVER_SEED_STORAGE_PREFIX}${pda.toBase58()}`;
+      localStorage.setItem(storageKey, hexSeed);
+
+      console.log("Stored server seed in localStorage with key:", storageKey);
 
       // Hash the seed for on-chain commitment
       const serverSeedHash = Array.from(await sha256Bytes(seedRaw));
+      console.log(
+        "Server seed hash (first 8 bytes):",
+        bytesToHex(new Uint8Array(serverSeedHash.slice(0, 8)))
+      );
 
       const methodBuilder = program.methods.initialize(
         newId,
@@ -616,6 +650,14 @@ export function usePokerGame() {
         .rpc();
 
       console.log("Initialize success, TX:", tx);
+
+      setGamePda(pda);
+      setTableId(newId);
+      localStorage.setItem(
+        `${ACTIVE_TABLE_STORAGE_PREFIX}${wallet.publicKey.toBase58()}`,
+        newId
+      );
+
       await fetchGame(pda);
     } catch (err: any) {
       console.error("Initialize error detail:", err);
@@ -672,7 +714,60 @@ export function usePokerGame() {
       setLoading(true);
       setError(null);
       try {
-        console.log("Revealing server seed...");
+        console.log("=== REVEAL SEED DEBUG ===");
+        console.log(
+          "Seed being revealed (first 8 bytes):",
+          bytesToHex(new Uint8Array(Array.from(seed).slice(0, 8)))
+        );
+
+        const computedHash = await sha256Bytes(
+          new Uint8Array(Array.from(seed))
+        );
+        console.log(
+          "Computed hash of seed (first 8 bytes):",
+          bytesToHex(computedHash.slice(0, 8))
+        );
+
+        try {
+          const gameAccount = await (program.account as any).game.fetch(
+            gamePda
+          );
+          const onChainHash = gameAccount.serverSeedHash;
+          console.log(
+            "On-chain seed hash (first 8 bytes):",
+            bytesToHex(new Uint8Array(onChainHash.slice(0, 8)))
+          );
+
+          const hashesMatch =
+            JSON.stringify(Array.from(computedHash)) ===
+            JSON.stringify(onChainHash);
+          console.log("Hashes match:", hashesMatch ? "✓ YES" : "✗ NO");
+
+          if (!hashesMatch) {
+            console.warn(
+              "⚠️ Hash mismatch detected in pre-validation (this may be a false positive)"
+            );
+            console.warn(
+              "Expected hash:",
+              bytesToHex(new Uint8Array(onChainHash))
+            );
+            console.warn("Computed hash:", bytesToHex(computedHash));
+            console.warn(
+              "Proceeding with transaction - blockchain will perform final validation."
+            );
+            // Don't throw - let the blockchain validate instead of blocking here
+          }
+        } catch (fetchError: any) {
+          if (fetchError.message?.includes("Server seed mismatch")) {
+            throw fetchError;
+          }
+          console.warn(
+            "Could not pre-validate hash (will let blockchain verify):",
+            fetchError.message
+          );
+        }
+
+        console.log("Sending reveal_seed transaction...");
         let builder = program.methods.revealSeed(Array.from(seed)).accounts({
           game: gamePda,
           host: sessionKeypair?.publicKey || wallet.publicKey,
@@ -725,14 +820,111 @@ export function usePokerGame() {
   );
 
   const getPlayerCards = useCallback(
-    (
+    async (
       gameId: PublicKey
-    ): { card1: number; card2: number; salt: number[] } | null => {
+    ): Promise<{ card1: number; card2: number; salt: number[] } | null> => {
       const key = `solshark:cards:${gameId.toBase58()}`;
       const data = localStorage.getItem(key);
-      return data ? JSON.parse(data) : null;
+      if (data) return JSON.parse(data);
+
+      // --- RECOVERY LOGIC ---
+      // If event was missed, we can reconstruct the cards because we use deterministic seeds
+      const program = getProgram();
+      if (!program || !wallet.publicKey) return null;
+
+      try {
+        const gameState = (await (program.account as any).game.fetch(
+          gameId
+        )) as any as GameState;
+        if (isWaiting(gameState.street)) return null;
+
+        const serverSeed = gameState.revealedSeed;
+        if (!serverSeed) return null;
+
+        // 1. Reconstruct Client Seeds
+        const clientSeedsArray: Uint8Array[] = [];
+        for (let i = 0; i < 6; i++) {
+          const playerAuth = gameState.players[i].authority;
+          if (gameState.players[i].status !== 0) {
+            // Use the same deterministic formula used in joinGame
+            const seedMaterial = new TextEncoder().encode(
+              `${playerAuth}:${gameId.toBase58()}`
+            );
+            const seedHash = await crypto.subtle.digest(
+              "SHA-256",
+              seedMaterial as any
+            );
+            clientSeedsArray.push(new Uint8Array(seedHash));
+          } else {
+            clientSeedsArray.push(new Uint8Array(32));
+          }
+        }
+
+        // 2. Reconstruct Final Seed
+        const seedMaterial = [];
+        seedMaterial.push(...serverSeed);
+        for (const s of clientSeedsArray) seedMaterial.push(...Array.from(s));
+        seedMaterial.push(...Array.from(gameId.toBuffer()));
+
+        const finalSeedBuffer = await crypto.subtle.digest(
+          "SHA-256",
+          new Uint8Array(seedMaterial) as any
+        );
+        const finalSeed = new Uint8Array(finalSeedBuffer);
+
+        // 3. Shuffle Deck (Match Rust LCG)
+        const deck = Array.from({ length: 52 }, (_, i) => i);
+        let state = new BN(finalSeed.slice(0, 8), "le");
+        const m = new BN("2").pow(new BN("64"));
+        const a = new BN("6364136223846793005");
+        const c = new BN("1442695040888963407");
+
+        for (let i = 51; i > 0; i--) {
+          state = state.mul(a).add(c).mod(m);
+          const j = state
+            .div(new BN("1000"))
+            .mod(new BN(i + 1))
+            .toNumber();
+          [deck[i], deck[j]] = [deck[j], deck[i]];
+        }
+
+        // 4. Find Player's Cards
+        let deckIdx = 0;
+        for (let i = 0; i < 6; i++) {
+          if (gameState.players[i].status !== 0) {
+            const card1 = deck[deckIdx++];
+            const card2 = deck[deckIdx++];
+
+            if (
+              gameState.players[i].authority === wallet.publicKey.toBase58()
+            ) {
+              const saltMaterial = [];
+              saltMaterial.push(...Array.from(gameId.toBuffer()));
+              saltMaterial.push(i);
+              saltMaterial.push(deckIdx); // Note: Rust uses the index AFTER both cards are dealt
+              saltMaterial.push(...Array.from(finalSeed.slice(0, 8)));
+
+              const saltHash = await crypto.subtle.digest(
+                "SHA-256",
+                new Uint8Array(saltMaterial) as any
+              );
+              const salt = Array.from(new Uint8Array(saltHash)).slice(0, 8);
+
+              const recovered = { card1, card2, salt };
+              // Store it so we don't have to calculate again
+              localStorage.setItem(key, JSON.stringify(recovered));
+              console.log("🛠️  Recovered cards via deterministic derivation!");
+              return recovered;
+            }
+          }
+        }
+      } catch (err) {
+        console.error("Failed to recover cards:", err);
+      }
+
+      return null;
     },
-    []
+    [getProgram, wallet.publicKey]
   );
 
   const setupCardListener = useCallback(
@@ -905,19 +1097,40 @@ export function usePokerGame() {
         if (result.type === "submitted") {
           console.log("Transaction submitted successfully!", result.signature);
 
-          // Wait a bit for the transaction to be processed by the validator
-          // before fetching the fresh game state for seed commitment
-          await new Promise((resolve) => setTimeout(resolve, 1000));
+          let freshGame = null;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, 1000 + attempt * 500)
+            );
+            freshGame = await fetchGame(targetPda);
+            if (
+              freshGame &&
+              freshGame.players.some(
+                (p) =>
+                  p.authority === wallet.publicKey?.toBase58() && p.status !== 0
+              )
+            ) {
+              console.log("Confirmed player joined in slot search.");
+              break;
+            }
+            console.log(
+              `Retry fetching game state (attempt ${attempt + 1})...`
+            );
+          }
 
-          // Each player must commit their own seed for the provably fair protocol
           console.log("Auto-committing client seed after joining...");
           try {
-            const seedBytes = hexToBytes(
-              clientSeedHex || bytesToHex(randomSeed())
-            );
             const seedStorageKey = `${SEED_BOOK_STORAGE_KEY}:${targetPda.toBase58()}`;
 
-            const freshGame = await fetchGame(targetPda);
+            const seedMaterial = new TextEncoder().encode(
+              `${wallet.publicKey?.toBase58()}:${targetPda.toBase58()}`
+            );
+            const seedHash = await crypto.subtle.digest(
+              "SHA-256",
+              seedMaterial as any
+            );
+            const seedBytes = new Uint8Array(seedHash);
+
             if (freshGame) {
               for (let i = 0; i < 6; i++) {
                 if (
@@ -938,8 +1151,23 @@ export function usePokerGame() {
               }
             }
 
-            await commitClientSeed(seedBytes);
-            console.log("Client seed committed successfully!");
+            const hash = await sha256Bytes(seedBytes);
+            console.log("Committing client seed hash:", bytesToHex(hash));
+
+            let commitBuilder = program.methods
+              .commitClientSeed(Array.from(hash))
+              .accounts({
+                game: targetPda,
+                player: sessionKeypair?.publicKey || wallet.publicKey,
+              });
+
+            if (sessionKeypair) {
+              commitBuilder = commitBuilder.signers([sessionKeypair]);
+            }
+
+            const commitTx = await commitBuilder.rpc();
+            console.log("Client seed committed successfully! Tx:", commitTx);
+            await fetchGame(targetPda);
           } catch (seedErr: any) {
             // If seed already committed, that's fine
             if (
@@ -1124,21 +1352,31 @@ export function usePokerGame() {
     setError(null);
     try {
       // STEP 1: Host must reveal the server seed if not already revealed
-      // The seed was stored in localStorage during initializeGame
-      const storedSeed = localStorage.getItem(
-        `${SERVER_SEED_STORAGE_PREFIX}${gamePda.toBase58()}`
-      );
-      if (storedSeed) {
-        console.log("Host revealing seed before starting...");
-        const seedBytes = hexToBytes(storedSeed);
-        await revealSeed(Array.from(seedBytes));
-      } else {
-        console.warn(
-          "No server seed found in localStorage for this table, trying fallback..."
+      const storageKey = `${SERVER_SEED_STORAGE_PREFIX}${gamePda.toBase58()}`;
+      const storedSeed = localStorage.getItem(storageKey);
+
+      if (!storedSeed) {
+        console.error("❌ CRITICAL: No server seed found in localStorage!");
+        console.error("Storage key:", storageKey);
+        console.error("Game PDA:", gamePda.toBase58());
+        console.error(
+          "Available storage keys:",
+          Object.keys(localStorage).filter((k) => k.includes("server-seed"))
         );
-        // Fallback to the default seed if missing (matches initializeGame default)
-        await revealSeed(Array.from(new Uint8Array(32).fill(1)));
+
+        setError(
+          "Cannot start game: Server seed not found. Only the game creator can start the game from the same browser. " +
+            "Solution: Close this game and create a new one, or clear your browser data and reinitialize."
+        );
+        throw new Error("Server seed not found in localStorage");
       }
+
+      console.log("✓ Found server seed in localStorage");
+      console.log("Seed (first 8 bytes):", storedSeed.slice(0, 16));
+
+      const seedBytes = hexToBytes(storedSeed);
+      console.log("Revealing server seed to blockchain...");
+      await revealSeed(Array.from(seedBytes));
 
       // STEP 2: Fetch current game state to identify active players
       console.log("Fetching game state to identify active players...");
@@ -1174,18 +1412,22 @@ export function usePokerGame() {
 
           // Try to retrieve the stored seed for this slot (only works if this client stored it)
           const slotKey = `${seedStorageKey}:slot${i}`;
-          const storedSeed = localStorage.getItem(slotKey);
+          const isolatedKey = `${seedStorageKey}:player:${gameState.players[i].authority}`;
+          const storedSeed =
+            localStorage.getItem(isolatedKey) || localStorage.getItem(slotKey);
+
           if (storedSeed) {
             clientSeeds.push(hexToBytes(storedSeed));
             console.log(`Retrieved seed for slot ${i} from local storage`);
           } else {
-            // Generate a dummy seed - this will fail on-chain verification if the
-            // real seed doesn't match, but that's expected for remote players
-            // In production, players would reveal their seeds to the host via a side channel
-            console.warn(
-              `No stored seed for slot ${i} - using zero seed (will fail if not our player)`
+            const data = new TextEncoder().encode(
+              `${gameState.players[i].authority}:${gamePda.toBase58()}`
             );
-            clientSeeds.push(new Uint8Array(32));
+            const hashBuffer = await crypto.subtle.digest(
+              "SHA-256",
+              data as any
+            );
+            clientSeeds.push(new Uint8Array(hashBuffer));
           }
         } else {
           // Inactive slot - use empty seed
@@ -1428,7 +1670,7 @@ export function usePokerGame() {
       throw new Error("Wallet not connected");
     }
 
-    const cards = getPlayerCards(gamePda);
+    const cards = await getPlayerCards(gamePda);
     if (!cards) {
       throw new Error(
         "Card data not found in localStorage. Cannot reveal hand without card data."
@@ -1506,6 +1748,67 @@ export function usePokerGame() {
     }
   }, [getProgram, wallet.publicKey, gamePda]);
 
+  const diagnoseServerSeed = useCallback(async () => {
+    if (!gamePda) return null;
+
+    const program = getProgram();
+    if (!program) return null;
+
+    const storageKey = `${SERVER_SEED_STORAGE_PREFIX}${gamePda.toBase58()}`;
+    const storedSeed = localStorage.getItem(storageKey);
+
+    try {
+      const gameAccount = await (program.account as any).game.fetch(gamePda);
+      const onChainHash = gameAccount.serverSeedHash;
+
+      if (!storedSeed) {
+        return {
+          status: "missing",
+          message: "Server seed not found in localStorage",
+          storageKey,
+          onChainHash: bytesToHex(new Uint8Array(onChainHash)),
+        };
+      }
+
+      const seedBytes = hexToBytes(storedSeed);
+      const computedHash = await sha256Bytes(seedBytes);
+      const hashesMatch =
+        JSON.stringify(Array.from(computedHash)) ===
+        JSON.stringify(onChainHash);
+
+      return {
+        status: hashesMatch ? "valid" : "mismatch",
+        message: hashesMatch
+          ? "Server seed is valid"
+          : "Server seed does not match on-chain hash",
+        storageKey,
+        storedSeedPreview: storedSeed.slice(0, 16) + "...",
+        computedHash: bytesToHex(computedHash),
+        onChainHash: bytesToHex(new Uint8Array(onChainHash)),
+      };
+    } catch (err) {
+      console.error("Failed to diagnose server seed:", err);
+      return null;
+    }
+  }, [gamePda, getProgram]);
+
+  const clearGameData = useCallback(() => {
+    if (!gamePda) return;
+
+    const storageKey = `${SERVER_SEED_STORAGE_PREFIX}${gamePda.toBase58()}`;
+    localStorage.removeItem(storageKey);
+
+    const activeTableKey = wallet.publicKey
+      ? `${ACTIVE_TABLE_STORAGE_PREFIX}${wallet.publicKey.toBase58()}`
+      : null;
+    if (activeTableKey) {
+      localStorage.removeItem(activeTableKey);
+    }
+
+    console.log("✓ Cleared game data for:", gamePda.toBase58());
+    alert("Game data cleared. Please close this game and create a new one.");
+  }, [gamePda, wallet.publicKey]);
+
   // Computed helpers
   const isPlayerInGame =
     game?.players.some(
@@ -1554,5 +1857,8 @@ export function usePokerGame() {
     revealHand,
     closeGame,
     setRoomId,
+    getPlayerCards,
+    diagnoseServerSeed,
+    clearGameData,
   };
 }

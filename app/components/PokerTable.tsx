@@ -1,9 +1,11 @@
 "use client";
 
-import React from "react";
+import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Card } from "./Card";
 import { Trophy, Users, Info, ExternalLink } from "lucide-react";
+import { PublicKey } from "@solana/web3.js";
+import { GameState, isWaiting, isInProgress } from "../hooks/usePokerGame";
 
 type TokenSymbol = "SOL" | "USDT" | "$SHARK";
 
@@ -24,18 +26,8 @@ interface Player {
   chips: number;
   status: number;
   currentBet: number;
-  revealedHand: number[];
   handCommitment: number[] | null;
-}
-
-interface GameState {
-  dealer: string;
-  pot: number;
-  turnIndex: number;
-  communityCards: number[];
-  players: Player[];
-  gameState: number;
-  deckIndex: number;
+  revealedHand: number[];
 }
 
 interface PokerTableProps {
@@ -45,6 +37,9 @@ interface PokerTableProps {
   tableAddress?: string | null;
   tableId?: string | null;
   currentPlayerAddress?: string | null;
+  getPlayerCards: (
+    gameId: PublicKey
+  ) => Promise<{ card1: number; card2: number; salt: number[] } | null>;
 }
 
 export const PokerTable: React.FC<PokerTableProps> = ({
@@ -54,6 +49,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   tableAddress,
   tableId,
   currentPlayerAddress,
+  getPlayerCards,
 }) => {
   if (loading) {
     return (
@@ -120,12 +116,10 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         animate={{ opacity: 1, scale: 1 }}
         className="relative aspect-[21/10] bg-gradient-to-b from-emerald-800 to-emerald-950 rounded-full border-[12px] border-emerald-950 shadow-[0_40px_100px_rgba(0,0,0,0.8),inset_0_0_80px_rgba(0,0,0,0.6)] flex items-center justify-center overflow-hidden"
       >
-        {/* Table Texture/Inner Ring */}
         <div className="absolute inset-0 border-[2px] border-emerald-500/10 rounded-full m-4"></div>
         <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/felt.png')] opacity-40"></div>
 
-        {/* Game Status Overlay */}
-        {game.gameState === 0 && (
+        {isWaiting(game.street) && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/20 backdrop-blur-[1px]">
             <motion.div
               initial={{ opacity: 0, scale: 0.9 }}
@@ -150,9 +144,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
           </div>
         )}
 
-        {/* Center Area (Community Cards & Pot) */}
         <div className="flex flex-col items-center gap-8 z-10">
-          {/* Pot Display */}
           <motion.div
             layoutId="pot"
             className="glass-dark border border-amber-500/30 rounded-full px-8 py-3 flex items-center gap-4 shadow-2xl"
@@ -165,7 +157,10 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                 Total Pot
               </span>
               <span className="text-white text-3xl font-black font-mono tracking-tight leading-none italic">
-                {formatChips(game.pot, token)}
+                {formatChips(
+                  game.pots.reduce((sum, pot) => sum + pot.amount, 0),
+                  token
+                )}
                 <span className="text-amber-500 text-sm ml-1 not-italic">
                   {token}
                 </span>
@@ -173,7 +168,6 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             </div>
           </motion.div>
 
-          {/* Community Cards */}
           <div className="flex gap-3 min-h-[110px] items-center">
             <AnimatePresence mode="popLayout">
               {game.communityCards.length === 0 ? (
@@ -199,159 +193,34 @@ export const PokerTable: React.FC<PokerTableProps> = ({
           </div>
         </div>
 
-        {/* Player Positions */}
         {game.players.map((player, idx) => {
           if (player.status === 0) return null;
 
-          const positions = [
-            "bottom-[-60px] left-1/2 -translate-x-1/2", // 0: Bottom Center
-            "bottom-[12%] left-[8%]", // 1: Bottom Left
-            "top-[12%] left-[8%]", // 2: Top Left
-            "top-[-60px] left-1/2 -translate-x-1/2", // 3: Top Center
-            "top-[12%] right-[8%]", // 4: Top Right
-            "bottom-[12%] right-[8%]", // 5: Bottom Right
-          ];
-
           const isCurrentTurn = game.turnIndex === idx;
+          const isMe = currentPlayerAddress === player.authority;
           const hasCards =
-            game.gameState > 0 &&
+            isInProgress(game.street) &&
             ((player.revealedHand && player.revealedHand[0] !== 255) ||
               player.handCommitment !== null);
 
           return (
-            <motion.div
+            <PlayerCard
               key={player.authority}
-              layout
-              className={`absolute ${positions[idx]} z-30`}
-            >
-              <motion.div
-                animate={
-                  isCurrentTurn ? { scale: 1.1, y: -5 } : { scale: 1, y: 0 }
-                }
-                className={`p-4 rounded-[2.5rem] ${
-                  isCurrentTurn
-                    ? "glass border-emerald-500/40 neon-glow"
-                    : "glass-dark border-white/5"
-                } border flex flex-col items-center gap-3 min-w-[160px] shadow-2xl relative`}
-              >
-                {/* Turn Indicator Ring */}
-                {isCurrentTurn && (
-                  <motion.div
-                    layoutId="turn-ring"
-                    className="absolute -inset-1 border-2 border-emerald-500 rounded-[2.6rem] opacity-50"
-                    animate={{ opacity: [0.3, 0.6, 0.3] }}
-                    transition={{ duration: 1.5, repeat: Infinity }}
-                  ></motion.div>
-                )}
-
-                {/* Avatar/Player Name */}
-                <div className="flex items-center gap-2">
-                  <div
-                    className={`w-8 h-8 rounded-full ${
-                      isCurrentTurn ? "bg-emerald-500" : "bg-slate-700"
-                    } flex items-center justify-center text-xs font-black`}
-                  >
-                    {idx + 1}
-                  </div>
-                  <div className="text-white text-[11px] font-bold tracking-widest bg-black/40 px-3 py-1 rounded-full border border-white/10 uppercase">
-                    {player.authority.slice(0, 4)}...
-                    {player.authority.slice(-2)}
-                  </div>
-                </div>
-
-                {/* Player Cards Overlay */}
-                <div className="flex -space-x-8 mb-1 scale-90">
-                  {player.revealedHand && player.revealedHand[0] !== 255 ? (
-                    <>
-                      <Card value={player.revealedHand[0]} revealed={true} />
-                      <Card value={player.revealedHand[1]} revealed={true} />
-                    </>
-                  ) : hasCards ? (
-                    <>
-                      <Card
-                        value={0}
-                        revealed={false}
-                        isCommitted={player.handCommitment !== null}
-                        isOwnCard={currentPlayerAddress === player.authority}
-                      />
-                      <Card
-                        value={0}
-                        revealed={false}
-                        isCommitted={player.handCommitment !== null}
-                        isOwnCard={currentPlayerAddress === player.authority}
-                      />
-                    </>
-                  ) : (
-                    <div className="text-slate-500 text-xs font-bold py-4">
-                      No cards yet
-                    </div>
-                  )}
-                </div>
-
-                {/* Stack & Bet */}
-                <div className="w-full space-y-1.5">
-                  <div className="flex justify-between items-center bg-black/40 rounded-xl px-3 py-2 border border-white/5">
-                    <span className="text-[9px] text-slate-500 font-black uppercase">
-                      Stack
-                    </span>
-                    <span className="text-white font-black text-sm">
-                      {formatChips(player.chips, token)}
-                    </span>
-                  </div>
-                  {player.currentBet > 0 && (
-                    <motion.div
-                      initial={{ scale: 0.8, opacity: 0 }}
-                      animate={{ scale: 1, opacity: 1 }}
-                      className="flex justify-between items-center bg-amber-500/10 rounded-xl px-3 py-2 border border-amber-500/20"
-                    >
-                      <span className="text-[9px] text-amber-500 font-black uppercase">
-                        Active Bet
-                      </span>
-                      <span className="text-amber-400 font-black text-sm">
-                        {formatChips(player.currentBet, token)}
-                      </span>
-                    </motion.div>
-                  )}
-                </div>
-
-                {player.status === 2 && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="absolute inset-0 bg-slate-950/80 backdrop-blur-[2px] rounded-[2.5rem] flex items-center justify-center z-40"
-                  >
-                    <span className="text-rose-500 font-black uppercase tracking-[0.2em] -rotate-12 border-4 border-rose-500 px-4 py-1 rounded-xl shadow-2xl">
-                      Folded
-                    </span>
-                  </motion.div>
-                )}
-
-                {player.status === 3 && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="absolute inset-0 bg-indigo-950/80 backdrop-blur-[2px] rounded-[2.5rem] flex items-center justify-center z-40"
-                  >
-                    <span className="text-indigo-400 font-black uppercase tracking-[0.2em] border-4 border-indigo-500 px-4 py-1 rounded-xl shadow-2xl">
-                      Away
-                    </span>
-                  </motion.div>
-                )}
-
-                {isCurrentTurn && game.gameState > 0 && (
-                  <div className="absolute -top-12 px-3 py-1 bg-emerald-500 text-white text-[10px] font-black rounded-lg shadow-lg uppercase tracking-tighter animate-bounce">
-                    Thinking...
-                  </div>
-                )}
-              </motion.div>
-            </motion.div>
+              player={player}
+              idx={idx}
+              isMe={isMe}
+              hasCards={hasCards}
+              isCurrentTurn={isCurrentTurn}
+              token={token}
+              getPlayerCards={getPlayerCards}
+              tableAddress={tableAddress}
+              isInProgress={isInProgress(game.street)}
+            />
           );
         })}
       </motion.div>
 
-      {/* Table Footer Info */}
       <div className="mt-20 flex flex-col gap-6 px-10">
-        {/* Table Address Display */}
         {tableAddress && (
           <div className="flex justify-center">
             <a
@@ -388,7 +257,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                 Round State
               </span>
               <span className="bg-emerald-500/10 text-emerald-400 px-3 py-1 rounded-full text-[10px] font-black border border-emerald-500/20 uppercase tracking-tighter">
-                {game?.gameState === 0 ? "WAITING" : "IN PROGRESS"}
+                {game && isWaiting(game.street) ? "WAITING" : "IN PROGRESS"}
               </span>
             </div>
           </div>
@@ -399,5 +268,176 @@ export const PokerTable: React.FC<PokerTableProps> = ({
         </div>
       </div>
     </div>
+  );
+};
+
+interface PlayerCardProps {
+  player: Player;
+  idx: number;
+  isMe: boolean;
+  hasCards: boolean;
+  isCurrentTurn: boolean;
+  token: TokenSymbol;
+  getPlayerCards: (
+    gameId: PublicKey
+  ) => Promise<{ card1: number; card2: number; salt: number[] } | null>;
+  tableAddress?: string | null;
+  isInProgress: boolean;
+}
+
+const PlayerCard: React.FC<PlayerCardProps> = ({
+  player,
+  idx,
+  isMe,
+  hasCards,
+  isCurrentTurn,
+  token,
+  getPlayerCards,
+  tableAddress,
+  isInProgress,
+}) => {
+  const [peekCards, setPeekCards] = useState<{
+    card1: number;
+    card2: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (isMe && hasCards && tableAddress) {
+      const checkCards = async () => {
+        const cards = await getPlayerCards(new PublicKey(tableAddress));
+        if (cards) setPeekCards(cards);
+      };
+      checkCards();
+    } else {
+      setPeekCards(null);
+    }
+  }, [isMe, hasCards, tableAddress, getPlayerCards]);
+
+  const positions = [
+    "bottom-[-60px] left-1/2 -translate-x-1/2",
+    "bottom-[12%] left-[8%]",
+    "top-[12%] left-[8%]",
+    "top-[-60px] left-1/2 -translate-x-1/2",
+    "top-[12%] right-[8%]",
+    "bottom-[12%] right-[8%]",
+  ];
+
+  return (
+    <motion.div layout className={`absolute ${positions[idx]} z-30`}>
+      <motion.div
+        animate={isCurrentTurn ? { scale: 1.1, y: -5 } : { scale: 1, y: 0 }}
+        className={`p-4 rounded-[2.5rem] ${
+          isCurrentTurn
+            ? "glass border-emerald-500/40 neon-glow"
+            : "glass-dark border-white/5"
+        } border flex flex-col items-center gap-3 min-w-[160px] shadow-2xl relative`}
+      >
+        {isCurrentTurn && (
+          <motion.div
+            layoutId="turn-ring"
+            className="absolute -inset-1 border-2 border-emerald-500 rounded-[2.6rem] opacity-50"
+            animate={{ opacity: [0.3, 0.6, 0.3] }}
+            transition={{ duration: 1.5, repeat: Infinity }}
+          ></motion.div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <div
+            className={`w-8 h-8 rounded-full ${
+              isCurrentTurn ? "bg-emerald-500" : "bg-slate-700"
+            } flex items-center justify-center text-xs font-black`}
+          >
+            {idx + 1}
+          </div>
+          <div className="text-white text-[11px] font-bold tracking-widest bg-black/40 px-3 py-1 rounded-full border border-white/10 uppercase">
+            {player.authority.slice(0, 4)}...
+            {player.authority.slice(-2)}
+          </div>
+        </div>
+
+        <div className="flex -space-x-8 mb-1 scale-90">
+          {player.revealedHand && player.revealedHand[0] !== 255 ? (
+            <>
+              <Card value={player.revealedHand[0]} revealed={true} />
+              <Card value={player.revealedHand[1]} revealed={true} />
+            </>
+          ) : hasCards ? (
+            <>
+              <Card
+                value={isMe && peekCards ? peekCards.card1 : 0}
+                revealed={isMe && !!peekCards}
+                isCommitted={player.handCommitment !== null}
+                isOwnCard={isMe}
+              />
+              <Card
+                value={isMe && peekCards ? peekCards.card2 : 0}
+                revealed={isMe && !!peekCards}
+                isCommitted={player.handCommitment !== null}
+                isOwnCard={isMe}
+              />
+            </>
+          ) : (
+            <div className="text-slate-500 text-xs font-bold py-4">
+              No cards yet
+            </div>
+          )}
+        </div>
+
+        <div className="w-full space-y-1.5">
+          <div className="flex justify-between items-center bg-black/40 rounded-xl px-3 py-2 border border-white/5">
+            <span className="text-[9px] text-slate-500 font-black uppercase">
+              Stack
+            </span>
+            <span className="text-white font-black text-sm">
+              {formatChips(player.chips, token)}
+            </span>
+          </div>
+          {player.currentBet > 0 && (
+            <motion.div
+              initial={{ scale: 0.8, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              className="flex justify-between items-center bg-amber-500/10 rounded-xl px-3 py-2 border border-amber-500/20"
+            >
+              <span className="text-[9px] text-amber-500 font-black uppercase">
+                Active Bet
+              </span>
+              <span className="text-amber-400 font-black text-sm">
+                {formatChips(player.currentBet, token)}
+              </span>
+            </motion.div>
+          )}
+        </div>
+
+        {player.status === 2 && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="absolute inset-0 bg-slate-950/80 backdrop-blur-[2px] rounded-[2.5rem] flex items-center justify-center z-40"
+          >
+            <span className="text-rose-500 font-black uppercase tracking-[0.2em] -rotate-12 border-4 border-rose-500 px-4 py-1 rounded-xl shadow-2xl">
+              Folded
+            </span>
+          </motion.div>
+        )}
+
+        {player.status === 3 && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="absolute inset-0 bg-indigo-950/80 backdrop-blur-[2px] rounded-[2.5rem] flex items-center justify-center z-40"
+          >
+            <span className="text-indigo-400 font-black uppercase tracking-[0.2em] border-4 border-indigo-500 px-4 py-1 rounded-xl shadow-2xl">
+              Away
+            </span>
+          </motion.div>
+        )}
+
+        {isCurrentTurn && isInProgress && (
+          <div className="absolute -top-12 px-3 py-1 bg-emerald-500 text-white text-[10px] font-black rounded-lg shadow-lg uppercase tracking-tighter animate-bounce">
+            Thinking...
+          </div>
+        )}
+      </motion.div>
+    </motion.div>
   );
 };

@@ -7,7 +7,7 @@ import { useWallet } from "@solana/wallet-adapter-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { PokerTable } from "../components/PokerTable";
 import { ActionMenu } from "../components/ActionMenu";
-import { usePokerGame } from "../hooks/usePokerGame";
+import { usePokerGame, isWaiting, isInProgress } from "../hooks/usePokerGame";
 import {
   Sparkles,
   Wallet,
@@ -17,6 +17,7 @@ import {
   Power,
   Coffee,
   LogOut,
+  Info,
 } from "lucide-react";
 import { PreActionSelector, PreAction } from "../components/PreActionSelector";
 import { ImBackOverlay } from "../components/ImBackOverlay";
@@ -72,6 +73,10 @@ export default function Home() {
     currentPlayerIndex,
     setRoomId,
     tableId,
+    getPlayerCards,
+    commitClientSeed,
+    diagnoseServerSeed,
+    clearGameData,
   } = usePokerGame();
   const [selectedToken, setSelectedToken] = useState<TokenSymbol>("SOL");
   const [buyInAmount, setBuyInAmount] = useState(
@@ -82,6 +87,31 @@ export default function Home() {
 
   const isCurrentTurn =
     game?.turnIndex === currentPlayerIndex && currentPlayerIndex !== -1;
+
+  const needsCommitment =
+    game &&
+    isPlayerInGame &&
+    currentPlayerIndex !== -1 &&
+    game.clientSeedCommitments[currentPlayerIndex] === null;
+
+  const handleReady = async () => {
+    if (!gamePda || !wallet.publicKey) return;
+
+    try {
+      const seedMaterial = new TextEncoder().encode(
+        `${wallet.publicKey.toBase58()}:${gamePda.toBase58()}`
+      );
+      const seedHash = await crypto.subtle.digest(
+        "SHA-256",
+        seedMaterial as BufferSource
+      );
+      const seedBytes = new Uint8Array(seedHash);
+
+      await commitClientSeed(seedBytes);
+    } catch (err) {
+      console.error("Failed to commit seed:", err);
+    }
+  };
 
   // Handle Auto Pre-actions
   useEffect(() => {
@@ -170,6 +200,59 @@ export default function Home() {
                 </button>
               </div>
             )}
+            {(error.includes("seed") ||
+              error.includes("Seed") ||
+              error.includes("hash")) &&
+              isHost && (
+                <div className="flex gap-4 mt-2">
+                  <button
+                    onClick={async () => {
+                      const diagnosis = await diagnoseServerSeed();
+                      if (diagnosis) {
+                        console.log("Server Seed Diagnosis:", diagnosis);
+                        alert(
+                          `Status: ${diagnosis.status}\n` +
+                            `Message: ${diagnosis.message}\n\n` +
+                            (diagnosis.storedSeedPreview
+                              ? `Stored Seed: ${diagnosis.storedSeedPreview}\n`
+                              : "") +
+                            (diagnosis.computedHash
+                              ? `Computed Hash: ${diagnosis.computedHash.slice(
+                                  0,
+                                  16
+                                )}...\n`
+                              : "") +
+                            (diagnosis.onChainHash
+                              ? `On-Chain Hash: ${diagnosis.onChainHash.slice(
+                                  0,
+                                  16
+                                )}...\n`
+                              : "")
+                        );
+                      }
+                    }}
+                    className="px-6 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors shadow-lg flex items-center gap-2"
+                  >
+                    <Info className="w-3 h-3" />
+                    Diagnose Seed
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (
+                        confirm(
+                          "This will clear the server seed from localStorage. You'll need to close and recreate the game. Continue?"
+                        )
+                      ) {
+                        clearGameData();
+                      }
+                    }}
+                    className="px-6 py-2 bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors shadow-lg flex items-center gap-2"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Clear Game Data
+                  </button>
+                </div>
+              )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -225,6 +308,7 @@ export default function Home() {
               tableAddress={gamePda?.toBase58()}
               tableId={tableId}
               currentPlayerAddress={wallet.publicKey?.toBase58()}
+              getPlayerCards={getPlayerCards}
             />
           </div>
 
@@ -344,8 +428,22 @@ export default function Home() {
                     </motion.button>
                   )}
 
+                  {/* Ready Button (for players who need to commit seed) */}
+                  {needsCommitment && (
+                    <motion.button
+                      whileHover={{ scale: 1.05 }}
+                      whileTap={{ scale: 0.95 }}
+                      onClick={handleReady}
+                      disabled={loading}
+                      className="px-8 py-3 bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 hover:to-amber-400 text-white font-black rounded-xl shadow-[0_10px_20px_rgba(245,158,11,0.3)] transition-all text-sm flex items-center gap-3 disabled:opacity-40 animate-pulse"
+                    >
+                      <Power className="w-5 h-5" />
+                      I&apos;M READY!
+                    </motion.button>
+                  )}
+
                   {/* Start Game Button (Host Only) */}
-                  {isHost && game.gameState === 0 && (
+                  {isHost && isWaiting(game.street) && (
                     <div className="flex flex-col gap-2">
                       <motion.button
                         whileHover={{ scale: 1.05 }}
@@ -378,9 +476,30 @@ export default function Home() {
                           p.status === 1 &&
                           game.clientSeedCommitments[i] === null
                       ) && (
-                        <p className="text-[10px] text-amber-500 font-bold uppercase tracking-widest text-center animate-pulse">
-                          All players must be ready
-                        </p>
+                        <div className="flex flex-col gap-1">
+                          <p className="text-[10px] text-amber-500 font-bold uppercase tracking-widest text-center animate-pulse">
+                            All players must be ready
+                          </p>
+                          <div className="flex gap-2 justify-center flex-wrap">
+                            {game.players.map((p, i) => {
+                              if (p.status !== 1) return null;
+                              const hasCommitted =
+                                game.clientSeedCommitments[i] !== null;
+                              return (
+                                <div
+                                  key={i}
+                                  className={`text-[9px] px-2 py-1 rounded ${
+                                    hasCommitted
+                                      ? "bg-emerald-500/20 text-emerald-400"
+                                      : "bg-amber-500/20 text-amber-400"
+                                  }`}
+                                >
+                                  Seat {i + 1}: {hasCommitted ? "✓" : "⏳"}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
                   )}
@@ -482,21 +601,23 @@ export default function Home() {
                   </motion.button>
                 </div>
 
-                {isPlayerInGame && !isCurrentTurn && game.gameState > 0 && (
-                  <div className="flex justify-center">
-                    <PreActionSelector
-                      selectedAction={preAction}
-                      onSelect={setPreAction}
-                      disabled={loading}
-                    />
-                  </div>
-                )}
+                {isPlayerInGame &&
+                  !isCurrentTurn &&
+                  isInProgress(game.street) && (
+                    <div className="flex justify-center">
+                      <PreActionSelector
+                        selectedAction={preAction}
+                        onSelect={setPreAction}
+                        disabled={loading}
+                      />
+                    </div>
+                  )}
 
                 <ActionMenu
                   onBet={placeBet}
                   onFold={fold}
                   onCheckCall={checkCall}
-                  disabled={loading || game.gameState === 0 || !isCurrentTurn}
+                  disabled={loading || isWaiting(game.street) || !isCurrentTurn}
                 />
               </motion.div>
             )}
